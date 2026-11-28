@@ -1,11 +1,15 @@
 "use client";
+import { nextRunAfter } from "@/lib/automation-schedule";
 import { useState } from "react";
+import { PlatformIcon, TemplateIcon, TriggerIcon } from "@/components/ui/icons";
+import InsightsCard from "@/components/agent/InsightsCard";
+import ScoreboardCard from "@/components/agent/ScoreboardCard";
 import AppShell from "@/components/layout/AppShell";
 import { useStore } from "@/lib/store";
 import { Button, Input, Card, Chip, SectionLabel, PageHeader, EmptyState } from "@/components/ui";
 import Link from "next/link";
 import type { AutomationRule, Platform, TriggerConfig } from "@/lib/types";
-import { PLATFORM_ICONS, PLATFORM_LABELS } from "@/lib/templates";
+import { PLATFORM_LABELS } from "@/lib/templates";
 import { format, parseISO } from "date-fns";
 
 type TriggerType = "rss" | "recurring" | "product_update";
@@ -36,7 +40,8 @@ const STATUS_COLORS = {
 };
 
 export default function AutomationPage() {
-  const { getActiveBrand, automationRules, addRule, updateRule, deleteRule } = useStore();
+  const { getActiveBrand, automationRules, addRule, updateRule, deleteRule, hydrate } = useStore();
+  const [runMsg, setRunMsg] = useState<string | null>(null);
   const brand = getActiveBrand();
   const [showForm, setShowForm] = useState(false);
   const [triggerType, setTriggerType] = useState<TriggerType>("rss");
@@ -72,7 +77,7 @@ export default function AutomationPage() {
     }
 
     const rule: AutomationRule = {
-      id: `rule_${Date.now()}`,
+      id: crypto.randomUUID(),
       brandId: brand.id,
       name: ruleName,
       trigger,
@@ -80,7 +85,7 @@ export default function AutomationPage() {
       status: "active",
       postsGenerated: 0,
       createdAt: new Date().toISOString(),
-      nextRun: new Date(Date.now() + 1000 * 60 * 60).toISOString(), // 1h from now
+      nextRun: nextRunAfter(trigger).toISOString(),
     };
 
     addRule(rule);
@@ -92,29 +97,22 @@ export default function AutomationPage() {
     setTopic("");
   };
 
+  // Runs the rule now with the same runner the cron uses; it writes a draft post.
   const testRule = async (rule: AutomationRule) => {
-    if (!brand) return;
     setTestingId(rule.id);
+    setRunMsg(null);
     try {
-      const context =
-        rule.trigger.type === "rss"
-          ? `New article from RSS feed: ${rule.trigger.feedUrl}`
-          : rule.trigger.type === "recurring"
-          ? `Recurring post — topic: ${(rule.trigger as any).topic || "general brand content"}`
-          : `New product detected at: ${(rule.trigger as any).sourceUrl}`;
-
-      await fetch("/api/automation", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          brandDNA: brand.dna,
-          triggerType: rule.trigger.type,
-          triggerContext: context,
-          platforms: rule.platforms,
-        }),
-      });
-      updateRule(rule.id, { postsGenerated: rule.postsGenerated + 1 });
-    } catch {}
+      const res = await fetch(`/api/rules/${rule.id}/run`, { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      setRunMsg(
+        res.ok
+          ? data.status === "drafted" ? `Draft created for "${rule.name}". Find it in the Calendar.` : data.message ?? "Nothing new to post."
+          : `Run failed: ${data.error ?? data.message ?? `HTTP ${res.status}`}`
+      );
+      await hydrate();
+    } catch (err) {
+      setRunMsg(`Run failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
     setTestingId(null);
   };
 
@@ -123,7 +121,6 @@ export default function AutomationPage() {
       <AppShell>
         <div className="p-8">
           <EmptyState
-            icon="⚡"
             title="No brand selected"
             description="Create a brand first to set up automation rules."
             action={<Link href="/onboarding"><Button>Create Brand</Button></Link>}
@@ -135,21 +132,30 @@ export default function AutomationPage() {
 
   return (
     <AppShell>
-      <div className="p-8 max-w-5xl mx-auto">
+      <div className="p-4 sm:p-8 max-w-5xl mx-auto">
         <PageHeader
           title="Automation"
-          subtitle={`Auto-generate content for ${brand.name}`}
+          subtitle={`Drafts that write themselves for ${brand.name}. You review and schedule them.`}
           action={
-            <Button onClick={() => setShowForm(true)}>+ New Rule</Button>
+            brandRules.length > 0 ? (
+              <Button onClick={() => setShowForm(true)}>New rule</Button>
+            ) : undefined
           }
         />
 
+        {runMsg && <p role="status" className="text-sm text-text-muted mb-4">{runMsg}</p>}
+        <div className="grid gap-6 md:grid-cols-2 mb-8">
+          <InsightsCard brandId={brand.id} />
+          <ScoreboardCard brandId={brand.id} />
+        </div>
+
         {/* Stats row */}
-        <div className="grid grid-cols-3 gap-4 mb-8">
+        {brandRules.length > 0 && (
+        <div className="grid grid-cols-3 gap-2 sm:gap-4 mb-8">
           {[
-            ["Active Rules", brandRules.filter((r) => r.status === "active").length, "text-success"],
-            ["Total Posts Generated", brandRules.reduce((a, r) => a + r.postsGenerated, 0), "text-accent-light"],
-            ["Paused Rules", brandRules.filter((r) => r.status === "paused").length, "text-text-muted"],
+            ["Active", brandRules.filter((r) => r.status === "active").length, "text-success"],
+            ["Posts written", brandRules.reduce((a, r) => a + r.postsGenerated, 0), "text-accent-light"],
+            ["Paused", brandRules.filter((r) => r.status === "paused").length, "text-text-muted"],
           ].map(([label, value, color]) => (
             <Card key={label as string} className="p-4 text-center">
               <p className={`text-3xl font-bold mb-1 ${color as string}`}>{value as number}</p>
@@ -157,12 +163,13 @@ export default function AutomationPage() {
             </Card>
           ))}
         </div>
+        )}
 
         {/* ── New rule form ── */}
         {showForm && (
           <Card className="p-6 mb-6 border-accent/30">
             <div className="flex items-center justify-between mb-5">
-              <h3 className="font-semibold text-lg">New Automation Rule</h3>
+              <h3 className="font-semibold text-lg">New rule</h3>
               <button onClick={() => setShowForm(false)} className="text-text-muted hover:text-text text-xl">×</button>
             </div>
 
@@ -179,7 +186,7 @@ export default function AutomationPage() {
                       : "border-border hover:border-accent/30"
                   }`}
                 >
-                  <span className="text-2xl block mb-2">{meta.icon}</span>
+                  <span className="block mb-2"><TriggerIcon type={type} /></span>
                   <p className="text-sm font-semibold mb-1">{meta.label}</p>
                   <p className="text-xs text-text-muted">{meta.description}</p>
                 </button>
@@ -273,7 +280,7 @@ export default function AutomationPage() {
                       : "border-border text-text-muted hover:border-accent/30"
                   }`}
                 >
-                  <span>{PLATFORM_ICONS[p]}</span>
+                  <span><PlatformIcon platform={p} /></span>
                   {PLATFORM_LABELS[p]}
                 </button>
               ))}
@@ -295,10 +302,9 @@ export default function AutomationPage() {
         {/* ── Rules list ── */}
         {brandRules.length === 0 && !showForm ? (
           <EmptyState
-            icon="⚡"
-            title="No automation rules yet"
-            description="Set up RSS feeds, recurring posts, or product update triggers to auto-generate content."
-            action={<Button onClick={() => setShowForm(true)}>+ Create First Rule</Button>}
+            title="No rules yet"
+            description="A rule writes posts for you on a schedule, when a feed updates, or when a product changes."
+            action={<Button onClick={() => setShowForm(true)}>Create a rule</Button>}
           />
         ) : (
           <div className="space-y-4">
@@ -309,7 +315,7 @@ export default function AutomationPage() {
                   <div className="flex items-start justify-between gap-4 flex-wrap">
                     <div className="flex items-start gap-4">
                       <div className="w-10 h-10 rounded-xl bg-accent/10 flex items-center justify-center text-xl shrink-0">
-                        {meta?.icon}
+                        <TriggerIcon type={rule.trigger.type} />
                       </div>
                       <div>
                         <div className="flex items-center gap-3 mb-1 flex-wrap">
@@ -322,20 +328,20 @@ export default function AutomationPage() {
                         <div className="flex gap-1.5 flex-wrap mb-2">
                           {rule.platforms.map((p) => (
                             <Chip key={p} variant="neutral" className="text-[10px]">
-                              {PLATFORM_ICONS[p]} {PLATFORM_LABELS[p as Platform]}
+                              <PlatformIcon platform={p} /> {PLATFORM_LABELS[p as Platform]}
                             </Chip>
                           ))}
                         </div>
                         {/* Trigger detail */}
                         <div className="text-xs text-text-muted">
                           {rule.trigger.type === "rss" && (
-                            <span>📡 {(rule.trigger as any).feedUrl} · every {(rule.trigger as any).checkIntervalHours}h</span>
+                            <span>{(rule.trigger as any).feedUrl} · every {(rule.trigger as any).checkIntervalHours}h</span>
                           )}
                           {rule.trigger.type === "recurring" && (
-                            <span>🔁 Every {(rule.trigger as any).intervalDays}d at {(rule.trigger as any).timeOfDay}</span>
+                            <span>Every {(rule.trigger as any).intervalDays}d at {(rule.trigger as any).timeOfDay}</span>
                           )}
                           {rule.trigger.type === "product_update" && (
-                            <span>🛍️ Watching {(rule.trigger as any).sourceUrl}</span>
+                            <span>Watching {(rule.trigger as any).sourceUrl}</span>
                           )}
                         </div>
                       </div>
@@ -360,7 +366,7 @@ export default function AutomationPage() {
                           loading={testingId === rule.id}
                           onClick={() => testRule(rule)}
                         >
-                          Test Run
+                          Run now
                         </Button>
                         <Button
                           size="sm"
@@ -391,12 +397,12 @@ export default function AutomationPage() {
 
         {/* How it works */}
         <Card className="mt-8 p-6">
-          <h3 className="font-semibold mb-4">How Automation Works</h3>
-          <div className="grid grid-cols-3 gap-6">
+          <h3 className="font-semibold mb-4">How it works</h3>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 sm:gap-6">
             {[
-              ["1. Trigger fires", "RSS feed publishes an article, your recurring schedule hits, or a new product is detected."],
-              ["2. Claude generates", "The post is created using your Brand DNA — caption, hashtags, image prompt, and CTA all on-brand."],
-              ["3. Scheduled & posted", "The post is added to your calendar queue and published at the optimal time."],
+              ["1. Something happens", "RSS feed publishes an article, your recurring schedule hits, or a new product is detected."],
+              ["2. Brandly writes the post", "It uses your brand profile, so the caption, hashtags, image idea and call to action sound like you."],
+              ["3. It lands on your calendar", "The post is added to your calendar queue."],
             ].map(([title, desc]) => (
               <div key={title as string}>
                 <p className="font-semibold text-sm mb-1 text-accent-light">{title as string}</p>

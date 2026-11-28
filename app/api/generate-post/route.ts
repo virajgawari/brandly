@@ -1,68 +1,69 @@
 import { NextRequest, NextResponse } from "next/server";
-import { generateText, parseJSON } from "@/lib/llm";
-import type { GeneratePostPayload, GeneratedPost } from "@/lib/types";
-import { CONTENT_TEMPLATES, PLATFORM_LIMITS } from "@/lib/templates";
+import type { GeneratePostPayload, ProductRef } from "@/lib/types";
+import { MAX_CAROUSEL_PRODUCTS } from "@/lib/content/brief";
+import { generatePost } from "@/lib/content/generate";
+import { errorResponse } from "@/lib/db/session";
+import { requireAi } from "@/lib/db/budget";
+import { trustedModel } from "@/lib/db/brands";
+import { enqueueAndKick } from "@/lib/jobs/queue";
+import { adminClient } from "@/lib/supabase/admin";
 
-const SYSTEM = `You are an expert social media content strategist.
-You write deeply on-brand content that feels human, not AI-generated.
-Return ONLY a JSON object — no markdown, no preamble.`;
+export const maxDuration = 60;
 
-export async function POST(req: NextRequest) {
-  try {
-    const body: GeneratePostPayload = await req.json();
-    const { brandDNA, template, topic, platforms, tone, additionalContext } = body;
-
-    const templateConfig = CONTENT_TEMPLATES.find((t) => t.id === template);
-    const platformLimitsList = platforms
-      .map((p) => `${p}: ${PLATFORM_LIMITS[p].caption} chars`)
-      .join(", ");
-
-    const userPrompt = `Brand DNA:
-${JSON.stringify(brandDNA, null, 2)}
-
-Content request:
-- Template: ${templateConfig?.label} — ${templateConfig?.promptHint}
-- Topic/focus: ${topic || "general brand content"}
-- Platforms: ${platforms.join(", ")}
-- Character limits: ${platformLimitsList}
-- Tone override: ${tone || "match brand tone"}
-- Additional context: ${additionalContext || "none"}
-
-Generate a full post package and return this JSON shape:
-{
-  "caption": string (primary caption, optimised for Instagram, within 2200 chars),
-  "hashtags": string[] (8-15 hashtags, mix of broad and niche, no # prefix needed — add it in the array),
-  "imagePrompt": string (detailed Midjourney/DALL-E style prompt that matches brand visual style, 2-3 sentences),
-  "cta": string (clear call to action, 1 sentence),
-  "bestTimeToPost": string (e.g. "Tuesday–Thursday, 7–9am or 6–8pm"),
-  "postType": string (e.g. "Carousel", "Single image", "Reel", "Story"),
-  "platformVariants": {
-    "instagram": string (caption adapted for Instagram),
-    "facebook": string (longer, more conversational, no hashtags needed),
-    "linkedin": string (professional tone, insight-driven, 3 hashtags max),
-    "twitter": string (punchy, under 280 chars including hashtags)
+/** Keeps only products that are the brand's own product photos, in the order sent. */
+function validProducts(body: GeneratePostPayload): ProductRef[] | undefined {
+  if (!body.products?.length) return undefined;
+  const own = new Map((body.brandModel?.expression.photos ?? []).filter((p) => p.role === "product").map((p) => [p.path, p]));
+  const out: ProductRef[] = [];
+  for (const p of body.products) {
+    const photo = own.get(p.path);
+    if (!photo || out.some((o) => o.path === p.path)) continue;
+    const name = (p.name || photo.product?.name || "").trim().slice(0, 60);
+    if (!name) continue;
+    const note = (p.note || photo.product?.note || "").trim().slice(0, 80);
+    out.push({ path: p.path, name, ...(note ? { note } : {}) });
   }
+  return out.length ? out.slice(0, MAX_CAROUSEL_PRODUCTS) : undefined;
 }
 
-Rules:
-- platformVariants must only include the requested platforms: ${platforms.join(", ")}
-- Write captions that sound like a real human, not AI
-- Embed the brand's communication tone and vibe naturally
-- hashtags array should include the # symbol`;
-
-    const raw = await generateText(SYSTEM, userPrompt, 2000);
-    const post = parseJSON<GeneratedPost>(raw);
-
-    if (!post) {
-      return NextResponse.json(
-        { error: "Failed to parse generated post" },
-        { status: 500 }
-      );
+// Picks a brief (format, hook, pillar) from the brand's recent posts, writes the post
+// with the full brand context, and chooses a layout. Runs through n8n when it is configured.
+export async function POST(req: NextRequest) {
+  try {
+    const s = await requireAi();
+    const body: GeneratePostPayload = await req.json().catch(() => null) as GeneratePostPayload;
+    if (!body) return NextResponse.json({ error: "Invalid request" }, { status: 400 });
+    body.brandModel = await trustedModel(s, body.brandModel);
+    if (!body.platforms?.length) return NextResponse.json({ error: "Choose at least one platform" }, { status: 400 });
+    const input = {
+      products: validProducts(body),
+      feature: "generate-post" as const,
+      model: body.brandModel,
+      dna: body.brandDNA,
+      platforms: body.platforms,
+      template: body.template,
+      topic: body.topic,
+      tone: body.tone,
+      additionalContext: body.additionalContext,
+      single: !!body.single,
+      n8nBody: body as unknown as Record<string, unknown>,
+    };
+    // Default: queue the work and return a job id (the client polls /api/jobs/[id]).
+    // Falls back to writing the post inline when the queue is unavailable or ?sync=1 is set.
+    if (req.nextUrl.searchParams.get("sync") !== "1" && adminClient()) {
+      const jobId = await enqueueAndKick({
+        kind: "generate.post",
+        workspaceId: s.workspaceId,
+        createdBy: s.userId,
+        maxAttempts: 1,
+        payload: { input },
+      });
+      return NextResponse.json({ jobId }, { status: 202 });
     }
-
-    return NextResponse.json({ post });
+    const result = await generatePost(input);
+    if ("error" in result) return NextResponse.json({ error: result.error }, { status: result.status });
+    return NextResponse.json(result);
   } catch (err) {
-    console.error("[generate-post]", err);
-    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
+    return errorResponse(err, "generate-post");
   }
 }

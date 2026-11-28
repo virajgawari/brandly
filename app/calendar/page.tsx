@@ -1,9 +1,13 @@
 "use client";
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
+import { PlatformIcon, TemplateIcon, TriggerIcon } from "@/components/ui/icons";
 import AppShell from "@/components/layout/AppShell";
 import { useStore } from "@/lib/store";
 import { Button, Card, Chip, SectionLabel, PageHeader, EmptyState } from "@/components/ui";
 import Link from "next/link";
+import UpcomingPosts from "@/components/calendar/UpcomingPosts";
+import PostMetricsForm from "@/components/agent/PostMetricsForm";
+import { downloadImage } from "@/lib/download";
 import {
   format, startOfMonth, endOfMonth, eachDayOfInterval,
   startOfWeek, endOfWeek, isSameMonth, isSameDay, parseISO,
@@ -11,7 +15,7 @@ import {
   startOfDay, endOfDay, getHours,
 } from "date-fns";
 import type { ScheduledPost, Platform } from "@/lib/types";
-import { PLATFORM_ICONS, PLATFORM_LABELS } from "@/lib/templates";
+import { PLATFORM_LABELS } from "@/lib/templates";
 import clsx from "clsx";
 import { DndProvider, useDrag, useDrop } from 'react-dnd';
 import { HTML5Backend } from 'react-dnd-html5-backend';
@@ -20,7 +24,7 @@ type ViewMode = "month" | "week";
 
 const STATUS_COLORS: Record<string, string> = {
   draft: "bg-text-muted/30 text-text-muted",
-  scheduled: "bg-accent/20 text-accent-light",
+  scheduled: "bg-sky-500/20 text-sky-400",
   published: "bg-success/20 text-success",
   failed: "bg-error/20 text-error",
 };
@@ -39,11 +43,14 @@ interface DraggablePostProps {
   post: ScheduledPost;
   onClick: (post: ScheduledPost) => void;
   className?: string;
+  canDrag?: boolean;
 }
 
-const DraggablePost: React.FC<DraggablePostProps> = ({ post, onClick, className }) => {
+const DraggablePost: React.FC<DraggablePostProps> = ({ post, onClick, className, canDrag = true }) => {
+  const draggable = canDrag && post.status !== "published";
   const [{ isDragging }, drag] = useDrag<DragItem, unknown, { isDragging: boolean }>(() => ({
     type: ItemTypes.POST,
+    canDrag: draggable,
     item: { id: post.id, scheduledAt: post.scheduledAt },
     collect: (monitor) => ({
       isDragging: monitor.isDragging(),
@@ -52,7 +59,9 @@ const DraggablePost: React.FC<DraggablePostProps> = ({ post, onClick, className 
 
   return (
     <button
-      ref={drag}
+      ref={(node) => {
+        drag(node);
+      }}
       onClick={() => onClick(post)}
       className={clsx(
         "w-full text-left px-1.5 py-0.5 rounded text-[10px] font-medium truncate",
@@ -60,9 +69,9 @@ const DraggablePost: React.FC<DraggablePostProps> = ({ post, onClick, className 
         className,
         isDragging ? "opacity-50" : "opacity-100"
       )}
-      style={{ cursor: 'grab' }}
+      style={{ cursor: draggable ? 'grab' : 'pointer' }}
     >
-      {PLATFORM_ICONS[post.platforms[0]]} {post.content.caption.slice(0, 20)}…
+      <PlatformIcon platform={post.platforms[0]} size={11} /> {post.content.caption.slice(0, 20)}{post.content.caption.length > 20 ? "…" : ""}
     </button>
   );
 };
@@ -86,7 +95,12 @@ const DroppableDay: React.FC<DroppableDayProps> = ({ day, children, onDropPost, 
   }));
 
   return (
-    <div ref={drop} className={clsx(className)}>
+    <div
+      ref={(node) => {
+        drop(node);
+      }}
+      className={clsx(className)}
+    >
       {children}
     </div>
   );
@@ -94,11 +108,45 @@ const DroppableDay: React.FC<DroppableDayProps> = ({ day, children, onDropPost, 
 
 
 export default function CalendarPage() {
-  const { getActiveBrand, posts, updatePost, deletePost } = useStore();
+  const { getActiveBrand, posts, updatePost, deletePost, addPost, hydrate, hydrated, account } = useStore();
+  const canEdit = !account || ["owner", "admin", "editor"].includes(account.role ?? "");
   const brand = getActiveBrand();
   const [viewMode, setViewMode] = useState<ViewMode>("month");
   const [currentDate, setCurrentDate] = useState(new Date());
   const [selectedPost, setSelectedPost] = useState<ScheduledPost | null>(null);
+  const [publishing, setPublishing] = useState(false);
+  const [publishMessage, setPublishMessage] = useState<string | null>(null);
+  useEffect(() => setPublishMessage(null), [selectedPost?.id]);
+  // Keep the detail panel in step with the store (status changes after publishing, deletes).
+  const live = selectedPost ? posts.find((p) => p.id === selectedPost.id) ?? null : null;
+  useEffect(() => {
+    if (selectedPost && live && (live.status !== selectedPost.status || live.scheduledAt !== selectedPost.scheduledAt)) setSelectedPost(live);
+  }, [live, selectedPost]);
+
+  // Publishes the stored post now. Future posts go out by themselves when their time comes (cron),
+  // so there is no separate "schedule" step here.
+  const publishNow = async (post: ScheduledPost) => {
+    setPublishing(true);
+    setPublishMessage(null);
+    try {
+      const res = await fetch("/api/publish", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ postId: post.id }),
+      });
+      const data = await res.json().catch(() => ({}));
+      const results: { platform: string; ok: boolean; error?: string }[] = data.results ?? [];
+      setPublishMessage(
+        results.length
+          ? results.map((r) => `${r.platform}: ${r.ok ? "published" : r.error}`).join(", ")
+          : data.error ?? (res.ok ? "Published." : `HTTP ${res.status}`)
+      );
+      await hydrate(); // the server owns the post's status
+    } catch (err) {
+      setPublishMessage(err instanceof Error ? err.message : String(err));
+    }
+    setPublishing(false);
+  };
 
   const brandPosts = brand ? posts.filter((p) => p.brandId === brand.id) : [];
 
@@ -125,32 +173,27 @@ export default function CalendarPage() {
     }
   };
 
-  const handleDropPost = useCallback((postId: string, newDate: Date) => {
-    const postToUpdate = brandPosts.find(p => p.id === postId);
-    if (postToUpdate) {
-      // Preserve the time component of the original scheduledAt if dropping on the same day
-      // Otherwise, set to a default time for the new day (e.g., 9 AM)
-      const originalScheduledAt = parseISO(postToUpdate.scheduledAt);
-      let updatedScheduledAt = newDate;
-
-      if (isSameDay(originalScheduledAt, newDate)) {
-        updatedScheduledAt.setHours(originalScheduledAt.getHours());
-        updatedScheduledAt.setMinutes(originalScheduledAt.getMinutes());
-      } else {
-        updatedScheduledAt.setHours(9); // Default to 9 AM for new days
-        updatedScheduledAt.setMinutes(0);
-      }
-
-      updatePost(postId, { scheduledAt: updatedScheduledAt.toISOString() });
+  const handleDropPost = useCallback((postId: string, day: Date) => {
+    const post = brandPosts.find((p) => p.id === postId);
+    if (!post || post.status === "published" || !canEdit) return;
+    // Move to the new day, keep the time of day. Never mutate the day cell's Date.
+    const old = parseISO(post.scheduledAt);
+    const next = new Date(day);
+    next.setHours(old.getHours(), old.getMinutes(), 0, 0);
+    if (isSameDay(old, next)) return;
+    if (post.status !== "draft" && next.getTime() < Date.now()) {
+      setPublishMessage("Pick a time in the future for a scheduled post.");
+      return;
     }
-  }, [brandPosts, updatePost]);
+    updatePost(postId, { scheduledAt: next.toISOString() });
+  }, [brandPosts, updatePost, canEdit]);
 
   if (!brand) {
+    if (!hydrated) return <AppShell><div className="p-8"><div className="h-96 rounded-xl bg-surface animate-pulse" /></div></AppShell>;
     return (
       <AppShell>
         <div className="p-8">
           <EmptyState
-            icon="📅"
             title="No brand selected"
             description="Create a brand to start scheduling content."
             action={<Link href="/onboarding"><Button>Create Brand</Button></Link>}
@@ -163,10 +206,10 @@ export default function CalendarPage() {
   return (
     <AppShell>
       <DndProvider backend={HTML5Backend}>
-        <div className="p-8 max-w-7xl mx-auto">
+        <div className="p-4 sm:p-8 max-w-7xl mx-auto">
           <PageHeader
-            title="Content Calendar"
-            subtitle={brand ? `Scheduling for ${brand.name}` : "Select a brand to see posts"}
+            title="Calendar"
+            subtitle={brand ? `Everything planned for ${brand.name}` : "Select a brand to see posts"}
             action={
               <div className="flex gap-2 items-center">
                 <div className="flex bg-surface border border-border rounded-xl overflow-hidden">
@@ -176,7 +219,7 @@ export default function CalendarPage() {
                       onClick={() => setViewMode(v)}
                       className={clsx(
                         "px-4 py-2 text-sm font-medium transition-colors capitalize",
-                        viewMode === v ? "bg-accent text-white" : "text-text-muted hover:text-text"
+                        viewMode === v ? "bg-accent text-accent-fg" : "text-text-muted hover:text-text"
                       )}
                     >
                       {v}
@@ -184,15 +227,16 @@ export default function CalendarPage() {
                   ))}
                 </div>
                 <Link href="/composer">
-                  <Button size="sm">+ New Post</Button>
+                  <Button size="sm">New post</Button>
                 </Link>
               </div>
             }
           />
 
-          <div className="grid grid-cols-4 gap-6">
+          <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
             {/* Calendar */}
-            <div className="col-span-3">
+            <div className="lg:col-span-3">
+              {!hydrated && <div className="h-96 rounded-xl bg-surface animate-pulse mb-4" aria-label="Loading posts" />}
               {/* Nav */}
               <div className="flex items-center justify-between mb-4">
                 <button onClick={() => nav("prev")} className="w-8 h-8 rounded-lg bg-card border border-border flex items-center justify-center text-text-muted hover:text-text transition-colors">
@@ -238,7 +282,7 @@ export default function CalendarPage() {
                           className={clsx(
                             "text-xs font-semibold w-6 h-6 flex items-center justify-center rounded-full mb-1",
                             isToday(day)
-                              ? "bg-accent text-white"
+                              ? "bg-accent text-accent-fg"
                               : inMonth
                               ? "text-text"
                               : "text-text-muted"
@@ -252,6 +296,7 @@ export default function CalendarPage() {
                               key={p.id}
                               post={p}
                               onClick={() => setSelectedPost(p)}
+                              canDrag={canEdit}
                             />
                           ))}
                           {dayPosts.length > 2 && (
@@ -284,7 +329,7 @@ export default function CalendarPage() {
                           <span
                             className={clsx(
                               "text-sm font-bold w-7 h-7 flex items-center justify-center rounded-full mx-auto",
-                              isToday(day) ? "bg-accent text-white" : "text-text"
+                              isToday(day) ? "bg-accent text-accent-fg" : "text-text"
                             )}
                           >
                             {format(day, "d")}
@@ -296,6 +341,7 @@ export default function CalendarPage() {
                               key={p.id}
                               post={p}
                               onClick={() => setSelectedPost(p)}
+                              canDrag={canEdit}
                               className="p-2 rounded-lg"
                             />
                           ))}
@@ -308,11 +354,12 @@ export default function CalendarPage() {
             </div>
 
             {/* ── Right: Post detail / Stats ── */}
-            <div className="col-span-1 space-y-5">
+            <div className="lg:col-span-1 space-y-5">
+              {brand && <UpcomingPosts brandId={brand.id} />}
               {/* Legend */}
               <Card className="p-4">
                 <SectionLabel>Status</SectionLabel>
-                <div className="space-y-2">
+                <div className="flex flex-wrap gap-2 lg:flex-col lg:items-start">
                   {Object.entries(STATUS_COLORS).map(([status, cls]) => (
                     <div key={status} className="flex items-center gap-2">
                       <span className={clsx("text-[10px] px-2 py-0.5 rounded-full font-medium capitalize", cls)}>
@@ -325,7 +372,7 @@ export default function CalendarPage() {
 
               {/* Stats */}
               <Card className="p-4">
-                <SectionLabel>This Month</SectionLabel>
+                <SectionLabel>Your posts</SectionLabel>
                 <div className="space-y-3">
                   {[
                     ["Scheduled", brandPosts.filter((p) => p.status === "scheduled").length],
@@ -356,27 +403,54 @@ export default function CalendarPage() {
                   <div className="flex gap-1 mb-3 flex-wrap">
                     {selectedPost.platforms.map((p) => (
                       <Chip key={p} variant="neutral" className="text-[10px]">
-                        {PLATFORM_ICONS[p]} {PLATFORM_LABELS[p as Platform]}
+                        <PlatformIcon platform={p} /> {PLATFORM_LABELS[p as Platform]}
                       </Chip>
                     ))}
                   </div>
+                  {selectedPost.mediaUrl && (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={selectedPost.mediaUrl}
+                      alt="Post image"
+                      className="w-full rounded-lg mb-3 border border-border"
+                    />
+                  )}
                   <p className="text-xs leading-relaxed text-text mb-4 line-clamp-4">
                     {selectedPost.content.caption}
                   </p>
-                  <div className="flex gap-2">
-                    {selectedPost.status === "scheduled" && (
-                      <Button
-                        variant="success"
-                        size="sm"
-                        onClick={() => {
-                          updatePost(selectedPost.id, { status: "published" });
-                          setSelectedPost({ ...selectedPost, status: "published" });
-                        }}
-                      >
-                        ✓ Mark Published
+                  {publishMessage && (
+                    <p className="text-[11px] whitespace-pre-line text-text-muted mb-3">{publishMessage}</p>
+                  )}
+                  <div className="flex gap-2 flex-wrap">
+                    {canEdit && selectedPost.status !== "published" && (
+                      <Button size="sm" loading={publishing} onClick={() => publishNow(selectedPost)}>
+                        {selectedPost.status === "failed" ? "Retry publishing" : "Publish now"}
                       </Button>
                     )}
-                    <Button
+                    {selectedPost.mediaUrl && (
+                      <Button variant="secondary" size="sm" onClick={() => downloadImage(selectedPost.mediaUrl!, `brandly-${selectedPost.id.slice(0, 8)}.png`)}>
+                        Download
+                      </Button>
+                    )}
+                    {canEdit && <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        // A fresh draft with the same content, a day after the original, with no metrics or publication history.
+                        const copy = {
+                          ...selectedPost,
+                          id: crypto.randomUUID(),
+                          status: "draft" as const,
+                          scheduledAt: new Date(new Date(selectedPost.scheduledAt).getTime() + 86_400_000).toISOString(),
+                          createdAt: new Date().toISOString(),
+                        };
+                        addPost(copy);
+                        setSelectedPost(copy);
+                      }}
+                    >
+                      Duplicate
+                    </Button>}
+                    {canEdit && <Button
                       variant="danger"
                       size="sm"
                       onClick={() => {
@@ -385,18 +459,16 @@ export default function CalendarPage() {
                       }}
                     >
                       Delete
-                    </Button>
+                    </Button>}
                   </div>
+                  {selectedPost.status === "published" && <PostMetricsForm postId={selectedPost.id} platforms={selectedPost.platforms} />}
                 </Card>
               ) : (
                 <Card className="p-4 text-center">
-                  <p className="text-xs text-text-muted">Click any post to view details</p>
+                  <p className="text-xs text-text-muted">Tap a post to see its details</p>
                 </Card>
               )}
 
-              <Link href="/composer">
-                <Button className="w-full" variant="ghost">+ Create New Post</Button>
-              </Link>
             </div>
           </div>
         </div>
